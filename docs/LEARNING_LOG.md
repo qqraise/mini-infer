@@ -133,6 +133,18 @@ MiniMind 的核心学习价值在于“彻底去黑盒”——全链路原生 P
 
 ---
 
-## 三、番外篇进阶方向（Bonus）
-1. **番外 A（`v6`）**：手写 **Triton Online-Softmax PagedAttention Decode Kernel** — 直接在片上 SRAM 跨非连续物理页做 FlashAttention 风格 Online Softmax，彻底消除 `k_pool[block_tables]` 的 HBM 中间拷贝与 `repeat_kv` 显存复制。
-2. **番外 B**：**W4A16 权重量化** 或 **Speculative Decoding（投机采样）**，进一步突破 V100 显存带宽极限。
+### ✅ 番外篇 A `v6`：手写 Triton Online-Softmax PagedAttention Decode Kernel
+- **解决的终极痛点**：在 `v5` 中，每次 Decode 仍需 `k_pool[block_tables]`（整块 HBM 拷贝）+ `repeat_kv`（GQA 显存再翻倍），8×1K 场景下 28 层每步多搬运超过 `1.5 GB` 冗余 HBM 流量。
+- **核心实现**：
+  - `grid = (B, num_heads)`，通过 `kv_head_idx = q_head_idx // n_rep` 直接做 **GQA 零拷贝映射**；
+  - 查页表把 `[16, 128]` 物理页直接载入片上 SRAM，用 FlashAttention 风格的 **Online Softmax（`m_i / l_i / acc`）** 就地归约；
+  - 循环边界 `tl.cdiv(ctx_len, BLOCK_SIZE)` 运行在 GPU 内部，**100% 兼容 CUDA Graph 动态长度重放**。
+- **V100 实测成绩**：
+  - 跨边界乱序测试（`L = 1, 15, 16, 17, 63, 128, 255, 512`）：`max_abs_diff = 2.44e-04`，5/5 端到端与 `v1` 100% 逐字对齐；
+  - 单层算子微基准（`B=16, L=1024`）：`1056.3 us → 266.7 us`（**单算子加速 `3.96x`**）；
+  - 8×1K 长上下文 Batched Decode（均开启 CUDA Graph + Triton RMSNorm/StoreKV）：**`329.8 tok/s → 771.6 tok/s`（端到端再加速 `2.34x`！）**。
+
+---
+
+## 三、番外篇 B（进阶方向）
+- **`v7`：W4A16 权重量化（Group-wise INT4 Packing + 手写 Triton 反量化融合 GEMV Kernel）** — 直击单请求 Decode 剩下的最后一道硬件瓶颈（每步从 HBM 搬运 196 个线性层权重），将线性层权重压缩 ~3.6x 并在寄存器内实时解包反量化计算！

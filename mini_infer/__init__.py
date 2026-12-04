@@ -35,6 +35,11 @@ from .v5_cuda_graph import (
     CUDAGraphRunner,
     FastPagedEngine,
 )
+from .v6_triton_paged_attn import (
+    triton_paged_decode_attention,
+    ZeroCopyPagedKVCache,
+    UltraFastEngine,
+)
 
 __all__ = [
     "ModelConfig",
@@ -67,4 +72,7 @@ __all__ = [
     "TritonPrefixPagedKVCache",
     "CUDAGraphRunner",
     "FastPagedEngine",
+    "triton_paged_decode_attention",
+    "ZeroCopyPagedKVCache",
+    "UltraFastEngine",
 ]
