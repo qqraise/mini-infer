@@ -18,7 +18,8 @@
 | **v3** | `mini_infer/v3_paged_attention.py` | ✅ 已通关 | `BlockManager` 分页显存池 + `write_kv` + 乱序物理块 Attention + OOM 抢占 | 同 128 MB KV 预算：显存利用率 **`6.0% → 95.7%`**，吞吐 **`25.4 → 228.9 tok/s`（`9.00x`）** |
 | **v4** | `mini_infer/v4_prefix_caching.py` | ✅ 已通关 | 滚雪球块哈希 + 惰性 LRU 缓存复用 + 右下对齐后缀 Prefill 因果掩码 | 2K 共享前缀：命中率 **99.3%**，热请求 TTFT **`84.5 → 40.5 ms`（`2.09x`）** |
 | **v5** | `mini_infer/v5_triton_ops.py`<br>`mini_infer/v5_cuda_graph.py` | ✅ 已通关 | 手写 Triton RMSNorm (`2.50x`) + Triton `store_kvcache` + CUDA Graph + Profiler | `cudaLaunchKernel` 砍掉 **99.8%**；单请求 TPOT **`37.85 → 6.87 ms`（`5.51x`, `140.8 tok/s`）**；16 并发 **`698.0 tok/s`（相对 v0 `23.4x`！）** |
-| **v6 (番外A)** | `mini_infer/v6_triton_paged_attn.py` | ✅ 已通关 | 手写 Triton Online-Softmax PagedAttention Decode（零 HBM Gather + GQA 零拷贝） | 单层算子 (`B=16,L=1K`) 提速 **`3.96x`**；8×1K 长上下文 Decode 再加速 **`2.34x`**（**`329.8 → 771.6 tok/s`**） |
+| **v6 (番外A)** | `mini_infer/v6_triton_paged_attn.py` | ✅ 已通关 | 手写 Triton Online-Softmax PagedAttention Decode（零 HBM Gather + GQA 零拷贝） | 单层算子 (`B=16,L=1K`) 提速 **`3.96x`**；8×1K 长上下文 Decode **`771.6 tok/s`（`2.34x`）**；单请求冲上 **`209.9 tok/s`（`4.76 ms`）** |
+| **v7 (番外B)** | `mini_infer/v7_w4a16_quant.py` | ✅ 已通关 | W4A16 Group-wise INT4 位打包 + 手写 Triton 反量化融合 GEMV + 196 层混合分派 | 线性层压缩 **`3.88x`**，整模常驻显存 **`1145 → 525.5 MB`（直省 `619.6 MB`）**；4 Triton Kernel + CUDA Graph **`190.7 tok/s`** |
 
 ---
 
@@ -55,7 +56,8 @@ mini-infer/
     ├── test_v3_correctness.py             # v3 乱序物理页数值对齐 (1e-7) + 12 并发端到端对齐
     ├── test_v4_correctness.py             # v4 哈希共享/惰性复活/LRU + 后缀掩码 + 6 并发对齐
     ├── test_v5_correctness.py             # v5 Triton 算子 + CUDA Graph 哑行补齐 + 端到端对齐
-    └── test_v6_paged_attn_kernel.py       # v6 跨页边界精度 + 动态 CUDA Graph + 端到端对齐
+    ├── test_v6_paged_attn_kernel.py       # v6 跨页边界精度 + 动态 CUDA Graph + 端到端对齐
+    └── test_v7_w4a16.py                   # v7 INT4 打包精度 + Triton GEMV + 196 层量化端到端测试
 ```
 
 ---
@@ -71,6 +73,7 @@ python tests/test_v3_correctness.py && python scripts/run_v3.py
 python tests/test_v4_correctness.py && python scripts/run_v4.py
 python tests/test_v5_correctness.py && python scripts/profile_v5.py && python scripts/run_v5.py
 python tests/test_v6_paged_attn_kernel.py && python scripts/run_v6.py
+python tests/test_v7_w4a16.py && python scripts/run_v7.py
 ```
 
 完整学习复盘与技术细节见 [docs/LEARNING_LOG.md](docs/LEARNING_LOG.md)。

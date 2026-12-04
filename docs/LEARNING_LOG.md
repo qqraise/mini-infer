@@ -146,5 +146,21 @@ MiniMind 的核心学习价值在于“彻底去黑盒”——全链路原生 P
 
 ---
 
-## 三、番外篇 B（进阶方向）
-- **`v7`：W4A16 权重量化（Group-wise INT4 Packing + 手写 Triton 反量化融合 GEMV Kernel）** — 直击单请求 Decode 剩下的最后一道硬件瓶颈（每步从 HBM 搬运 196 个线性层权重），将线性层权重压缩 ~3.6x 并在寄存器内实时解包反量化计算！
+### ✅ 番外篇 B `v7`：W4A16 Group-wise INT4 权重量化 + 手写 Triton 反量化融合 GEMV Kernel
+- **核心设计（对标 AWQ / Marlin / llama.cpp）**：
+  - **Group-wise 对称 INT4 打包（`group_size=128`）**：量化到 `[-7, +7]` 加偏置 `+8` 映射为 `[1, 15]`，将相邻 2 个权重打包进 1 个 `uint8`（低 4 位存偶数、高 4 位存奇数），线性层体积压缩 **`3.88x`**（`6.00 MB → 1.55 MB`），重构余弦相似度 `0.993198`。
+  - **Triton 寄存器内解包反量化融合 GEMV (`_w4a16_gemv_kernel`)**：每次外循环恰好处理 1 个量化分组（`128` 权重 = `64` 字节 = 仅读 1 次 `scale`），在片上寄存器就地解包乘加，绝不把反量化后的 FP16 权重写回 HBM，且 **100% 兼容 CUDA Graph**。
+  - **Decode / Prefill 混合分派 (`W4A16Linear`)**：小 Batch（`M <= 8`，访存受限）走手写 Triton W4A16 GEMV；大 Batch（`M > 8`，算力受限）反量化为 FP16 调 cuBLAS Tensor Core `F.linear`；替换全部 **196 个 Transformer 线性层**（保留 `embed_tokens / lm_head` 为 FP16 保护输出质量）。
+- **V100 实测数据与硬件架构复盘**：
+  - 模型常驻显存：**`1145.0 MB → 525.5 MB`（直省 `619.6 MB`，整模压缩 `2.18x`）**，其中 `~297 MB` 为保留 FP16 的 `151936 × 1024` 词表层，196 个线性层合计仅占 `~228 MB`；
+  - 端到端单请求 Decode（4 个手写 Triton Kernel + CUDA Graph）：FP16 `v6` 达到 **`4.76 ms (209.9 tok/s)`**，W4A16 `v7` 达到 **`5.24 ms (190.7 tok/s)`**，中文回答流畅准确；
+  - **关键系统洞见**：在 `0.6B` 小模型（单层仅 `6 MB`，V100 900 GB/s 带宽仅需 `~6.7 us`）上，教学版逐字节 `uint8` 加载 + 寄存器解包 ALU 指令开销略高于 cuBLAS 手调 Volta 汇编；而在 **7B / 32B / 70B** 大模型（单层 `100+ MB` 完全受限 HBM 带宽）结合 128-bit `uint32` 向量化打包加载（如 Marlin）时，W4A16 会同时带来 **~3.5x 显存压缩 + 2.5x~3.5x Decode 加速**。
+
+---
+
+## 三、全系列大满贯总结（`v0 → v7`）
+- **4 个手写 Triton GPU Kernel**：`RMSNorm`（`2.50x`）、`store_kvcache`（`0` 误差）、`Online-Softmax PagedAttention`（`3.96x` 单算子 / `2.34x` 8×1K Decode）、`W4A16 Dequant-GEMV`（`3.88x` 权重压缩）。
+- **端到端极限成绩（`Qwen3-0.6B` FP16/INT4 on Tesla V100-32GB）**：
+  - 单请求速度：**`29.8 tok/s`（`v0`）→ `209.9 tok/s`（`v6`，`7.0x` 延迟压缩！）**
+  - 多并发吞吐：**`29.8 tok/s`（`v0`）→ `698.0 tok/s`（`v5` 16 并发，`23.4x`）/ `771.6 tok/s`（`v6` 8×1K 长上下文！）**
+  - 模型常驻显存：**`1145 MB`（FP16）→ `525.5 MB`（`v7` W4A16，省 `619.6 MB`！）**

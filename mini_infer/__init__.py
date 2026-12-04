@@ -40,6 +40,13 @@ from .v6_triton_paged_attn import (
     ZeroCopyPagedKVCache,
     UltraFastEngine,
 )
+from .v7_w4a16_quant import (
+    quantize_w4a16,
+    dequantize_w4a16,
+    triton_w4a16_gemv,
+    W4A16Linear,
+    quantize_model_w4a16,
+)
 
 __all__ = [
     "ModelConfig",
@@ -75,4 +82,9 @@ __all__ = [
     "triton_paged_decode_attention",
     "ZeroCopyPagedKVCache",
     "UltraFastEngine",
+    "quantize_w4a16",
+    "dequantize_w4a16",
+    "triton_w4a16_gemv",
+    "W4A16Linear",
+    "quantize_model_w4a16",
 ]
