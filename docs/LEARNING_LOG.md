@@ -97,17 +97,42 @@ MiniMind 的核心学习价值在于“彻底去黑盒”——全链路原生 P
 
 ---
 
-### 🚧 第 5 关 `v4`：Prefix Caching 前缀缓存复用（当前进度）
-- 已完成骨架搭建（`mini_infer/v4_prefix_caching.py`）、`model.py` 后缀 Prefill 钩子、3 项验收测试与 2K 共享前缀 TTFT 压测脚本。
-- 待完成的 4 个核心 `TODO`：
-  1. `compute_block_hash` & `PrefixBlockManager.allocate_for_prefill`（滚雪球哈希、满块复用/复活、整块边界留 1 token 算 logits、LRU 淘汰清理旧哈希）
-  2. `PrefixBlockManager.free`（惰性回收：归还到 `free_blocks` 队尾但保留 `hash_to_block`）
-  3. `PrefixPagedKVCache.paged_prefill_attention`（**右下对齐因果掩码 `k_pos <= q_pos`**，同时也是 Chunked Prefill 的核心数学公式）
-  4. `PrefixCacheEngine._build_prefill_context` & `step`（跳过已缓存前缀，仅对未命中后缀执行 Suffix Prefill）
+### ✅ 第 5 关 `v4`：Prefix Caching 前缀缓存复用
+- **核心设计（对标 vLLM APC / SGLang RadixAttention）**：
+  - 滚雪球块哈希 `h_i = hash((h_{i-1}, tuple(block_tokens)))`，仅对满块注册；
+  - 整块边界保护：最多命中 `(prompt_len - 1) // block_size` 块，保证至少留出 1 个未命中 token 送入模型计算首字 logits；
+  - **惰性 LRU 缓存保留**：请求结束 `free()` 时将 `ref_count == 0` 的块放回 `free_blocks` 队尾，**绝不删除 `hash_to_block`**，后续请求可直接从 `free_blocks` 复活复用；
+  - **右下对齐后缀因果掩码（`k_pos <= q_pos`）**：彻底解决 `L_q < L_k` 时 SDPA `is_causal=True` 左上对齐算错的问题（同时也是 Chunked Prefill 的核心数学公式）。
+- **验收与 V100 2K 共享前缀 TTFT 实测**：
+  - 单元测试：Suffix Prefill 与全量 Prefill 最大误差 **`2.38e-07`**；6 条共享长 System Prompt 请求 **6/6 逐字对齐 `v1`**，物理块 0 泄漏。
+  - 2K 共享前缀（`2048` 公共前缀 + `~15` 独立问题）：热请求 `#1~#9` 平均 TTFT 从 **`84.50 ms` → `40.50 ms`（`2.09x` 加速）**，命中率 **99.3%**，剩余物理块 `256/256`。
 
 ---
 
-### ⏳ 第 6 关 `v5`（下一步规划）
-- **CUDA Graph**：捕获常见 Decode Batch Size 的计算图，直接击穿当前 `~33 ms` 的 Python Kernel Launch Overhead 天花板。
-- **Triton 算子**：手写 `fused_rms_norm` 与 `paged_attention_decode` Kernel，消除纯 PyTorch `k_pool[block_tables]` 的中间显存拷贝。
-- **Profiling**：用 PyTorch Profiler / Nsight Systems 对比优化前后 GPU Timeline。
+### ✅ 第 6 关 `v5`：Triton 融合算子 + CUDA Graph + PyTorch Profiler（压轴终局）
+- **核心实现**：
+  1. **手写 Triton Fused RMSNorm (`_rms_norm_kernel`)**：将模型 113 次 RMSNorm（LayerNorm + QK-Norm + Final Norm）从每次 5~6 个零碎 PyTorch 小算子融合为单次片上 SRAM 读写。实测单次耗时 **`105.5 us → 42.2 us`（`2.50x`）**。
+  2. **手写 Triton `store_kvcache` (`_store_kvcache_kernel`)**：对标 vLLM `reshape_and_cache`，单 Kernel 合并写入 K/V 分页物理池，与 PyTorch 逐 Bit 0 误差（`0.00e+00`）。
+  3. **CUDA Graph 捕获与重放 (`CUDAGraphRunner`)**：为 `(1, 2, 4, 8, 16)` 分配静态 GPU 输入缓冲 → 侧流 Warmup 3 次 → `torch.cuda.graph` 录制完整 28 层 Decode 图；预留最后 1 个物理块作为哑行垃圾桶 `dummy_slot`，保证非整桶（如 `bs=3→4`）补齐重放绝不污染真实 Block 0！
+- **PyTorch Profiler 铁证（16 步 Decode 合计）**：
+
+| Profiler 指标 | Before (`Eager PyTorch`) | After (`v5: Triton + CUDA Graph`) | 变化 |
+| :--- | ---: | ---: | :---: |
+| **`cudaLaunchKernel` 次数** | **31,200 次**（1,950 次/步） | **64 次**（+ 16 次 `cudaGraphLaunch`） | **砍掉 99.8%！** |
+| **CPU 总耗时** | **824.58 ms**（51.54 ms/step） | **124.07 ms**（7.75 ms/step） | **降低 6.65x** |
+| **GPU 实际计算耗时** | 117.60 ms（7.35 ms/step） | **111.12 ms**（6.94 ms/step） | **CPU 与 GPU 彻底齐平** |
+
+- **终极速度天梯榜（V100-32GB, `Qwen3-0.6B` FP16）**：
+
+| 配置 | 单请求 Decode TPOT | 单请求速度 | 16 并发总吞吐 | 相对 `v0` 累计吞吐 |
+| :--- | ---: | ---: | ---: | :---: |
+| `v0` Naive (`bs=1`) | 33.54 ms | 29.8 tok/s | 29.8 tok/s | 1.0x |
+| `v4` Eager Paged + Prefix | 37.85 ms | 26.4 tok/s | 355.7 tok/s | 11.9x |
+| `v4` + Triton 融合算子 | 34.50 ms | 29.0 tok/s | 388.9 tok/s | 13.1x |
+| **`v5` + Triton + CUDA Graph** | **6.87 ms** | **140.8 tok/s** | **698.0 tok/s** | **23.4x** |
+
+---
+
+## 三、番外篇进阶方向（Bonus）
+1. **番外 A（`v6`）**：手写 **Triton Online-Softmax PagedAttention Decode Kernel** — 直接在片上 SRAM 跨非连续物理页做 FlashAttention 风格 Online Softmax，彻底消除 `k_pool[block_tables]` 的 HBM 中间拷贝与 `repeat_kv` 显存复制。
+2. **番外 B**：**W4A16 权重量化** 或 **Speculative Decoding（投机采样）**，进一步突破 V100 显存带宽极限。

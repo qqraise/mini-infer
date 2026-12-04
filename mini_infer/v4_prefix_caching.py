@@ -65,7 +65,7 @@ def compute_block_hash(prev_hash: int, block_tokens: List[int]) -> int:
     # TODO 1a (v4): 一行实现滚雪球哈希
     # 提示：return hash((prev_hash, tuple(block_tokens)))
     # ==================================================================
-    raise NotImplementedError("TODO 1a (v4): 请实现 compute_block_hash()")
+    return hash((prev_hash, tuple(block_tokens)))
 
 
 class PrefixBlockManager(BlockManager):
@@ -166,7 +166,53 @@ class PrefixBlockManager(BlockManager):
         #   self.total_prompt_tokens += prompt_len
         #   self.total_cached_tokens += seq.num_cached_tokens
         # ==================================================================
-        raise NotImplementedError("TODO 1b (v4): 请实现 PrefixBlockManager.allocate_for_prefill()")
+        prompt_len = len(seq.prompt_ids)
+        num_blocks_needed = self.num_blocks_for_tokens(prompt_len)
+        max_cacheable = (prompt_len - 1) // self.block_size
+        seq.num_cached_tokens = 0
+        prev_h = -1
+        prefix_matching = True
+
+        for i in range(num_blocks_needed):
+            blk_toks = seq.prompt_ids[i * self.block_size : (i + 1) * self.block_size]
+            is_full = (len(blk_toks) == self.block_size)
+            h = compute_block_hash(prev_h, blk_toks) if is_full else -1
+
+            # 情况 A：前缀仍在连续命中，且本块在允许缓存范围内，且哈希表命中
+            if prefix_matching and i < max_cacheable and is_full and h in self.hash_to_block:
+                bid = self.hash_to_block[h]
+                if self.ref_counts[bid] == 0:
+                    # 物理块处于“已释放但仍缓存”状态 -> 从 free_blocks 中复活
+                    self.free_blocks.remove(bid)
+                self.ref_counts[bid] += 1
+                seq.block_table.append(bid)
+                seq.num_cached_tokens += self.block_size
+                prev_h = h
+            else:
+                # 情况 B：首次未命中（之后所有块都不可再前缀命中）
+                prefix_matching = False
+                assert self.num_free_blocks >= 1, "物理块不足！"
+                bid = self.free_blocks.popleft()  # LRU：从队头淘汰最久未用的空闲块
+
+                # 若该物理块之前残留着旧哈希映射，必须先从 hash_to_block 清除
+                old_h = self.block_hashes[bid]
+                if old_h != -1:
+                    if self.hash_to_block.get(old_h) == bid:
+                        del self.hash_to_block[old_h]
+                    self.block_hashes[bid] = -1
+
+                self.ref_counts[bid] = 1
+                seq.block_table.append(bid)
+
+                # 若这个新分配的块是“满块”且之前还没被别的块注册过，立刻注册哈希供后续请求复用
+                if is_full and h != -1:
+                    if h not in self.hash_to_block:
+                        self.hash_to_block[h] = bid
+                        self.block_hashes[bid] = h
+                    prev_h = h
+
+        self.total_prompt_tokens += prompt_len
+        self.total_cached_tokens += seq.num_cached_tokens
 
     def append_slot(self, seq: PrefixSequence) -> None:
         """Decode 跨页扩容：从 LRU 队头取块并清理旧哈希（已为你写好，注意和 TODO 1b 一致）。"""
@@ -197,7 +243,11 @@ class PrefixBlockManager(BlockManager):
         #         self.free_blocks.append(bid)  # 放到队尾（最近刚用过，最晚被 LRU 淘汰）
         #   seq.block_table.clear()
         # ==================================================================
-        raise NotImplementedError("TODO 2 (v4): 请实现 PrefixBlockManager.free()")
+        for bid in seq.block_table:
+            self.ref_counts[bid] -= 1
+            if self.ref_counts[bid] == 0:
+                self.free_blocks.append(bid)
+        seq.block_table.clear()
 
 
 class PrefixPagedKVCache(PagedKVCache):
@@ -249,7 +299,23 @@ class PrefixPagedKVCache(PagedKVCache):
         #        且自然遮掉了超过总长度的页尾空槽！）
         #   5) 返回 F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         # ==================================================================
-        raise NotImplementedError("TODO 3 (v4): 请实现 PrefixPagedKVCache.paged_prefill_attention()")
+        bsz, max_num_blocks = block_tables.shape  # bsz == 1
+        l_q = q.shape[2]
+        max_kv_len = max_num_blocks * self.block_size
+
+        k_blocks = self.k_pool[layer_idx][block_tables]
+        v_blocks = self.v_pool[layer_idx][block_tables]
+        k = k_blocks.reshape(bsz, max_kv_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v_blocks.reshape(bsz, max_kv_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        k = repeat_kv(k, n_rep)
+        v = repeat_kv(v, n_rep)
+
+        q_pos = torch.arange(num_cached_tokens, num_cached_tokens + l_q, device=q.device).unsqueeze(1)
+        k_pos = torch.arange(max_kv_len, device=q.device).unsqueeze(0)
+        attn_mask = (k_pos <= q_pos).view(1, 1, l_q, max_kv_len)
+
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
 
 
 class PrefixScheduler(PagedScheduler):
@@ -336,7 +402,21 @@ class PrefixCacheEngine(PagedEngine):
         #          num_cached_tokens=seq.num_cached_tokens,
         #      )
         # ==================================================================
-        raise NotImplementedError("TODO 4a (v4): 请实现 PrefixCacheEngine._build_prefill_context()")
+        slots = [
+            seq.block_table[pos // self.block_size] * self.block_size + (pos % self.block_size)
+            for pos in range(seq.num_cached_tokens, len(seq.prompt_ids))
+        ]
+        slot_mapping = torch.tensor(slots, dtype=torch.long, device=self.device)
+        block_tables = None
+        if seq.num_cached_tokens > 0:
+            block_tables = torch.tensor([seq.block_table], dtype=torch.long, device=self.device)
+        return PagedContext(
+            is_prefill=True,
+            slot_mapping=slot_mapping,
+            block_tables=block_tables,
+            num_cached_tokens=seq.num_cached_tokens,
+        )
+        
 
     @torch.inference_mode()
     def step(self) -> Tuple[str, int]:
@@ -363,4 +443,45 @@ class PrefixCacheEngine(PagedEngine):
         #   4) self.scheduler.postprocess(mode, seqs, next_token_ids)
         #   5) return (mode, len(seqs))
         # ==================================================================
-        raise NotImplementedError("TODO 4b (v4): 请实现 PrefixCacheEngine.step()")
+        mode, seqs = self.scheduler.schedule()
+        if mode == "idle": 
+            return ("idle", 0)
+        elif mode == "prefill":
+            seq = seqs[0]
+            paged_ctx = self._build_prefill_context(seq)
+            seq = seqs[0]
+            paged_ctx = self._build_prefill_context(seq)
+
+            # 只喂入未命中的后缀 token，且 position_ids 从 seq.num_cached_tokens 起步
+            uncached_ids = seq.prompt_ids[seq.num_cached_tokens:]
+            input_ids = torch.tensor([uncached_ids], dtype=torch.long, device=self.device)
+            position_ids = torch.arange(
+                seq.num_cached_tokens, len(seq.prompt_ids), dtype=torch.long, device=self.device
+            ).unsqueeze(0)
+            logits = self.model(input_ids, position_ids=position_ids, kv_cache=self.kv_cache, paged_ctx=paged_ctx)
+
+            if seq.temperature <= 0.0:
+                next_token_ids = [int(logits[0, -1, :].argmax(dim=-1).item())]
+            else:
+                next_token_ids = [
+                    int(NaiveGenerator.sample_next_token(logits[0:1, -1, :], temperature=seq.temperature).item())
+                ]
+        elif mode == "decode":
+            paged_ctx = self._build_decode_context(seqs)
+            input_ids = torch.tensor([[s.last_token_id] for s in seqs], dtype=torch.long, device=self.device)
+            position_ids = torch.tensor([[s.cur_pos] for s in seqs], dtype=torch.long, device=self.device)
+            logits = self.model(input_ids, position_ids=position_ids, kv_cache=self.kv_cache, paged_ctx=paged_ctx)
+
+            if all(s.temperature <= 0.0 for s in seqs):
+                next_token_ids = logits[:, -1, :].argmax(dim=-1).tolist()
+            else:
+                next_token_ids = [
+                    int(NaiveGenerator.sample_next_token(logits[i:i+1, -1, :], temperature=s.temperature).item())
+                    for i, s in enumerate(seqs)
+                ]
+        else:
+            raise ValueError(f"未知的调度模式: {mode}")
+
+        self.scheduler.postprocess(mode, seqs, next_token_ids)
+        return (mode, len(seqs))
+

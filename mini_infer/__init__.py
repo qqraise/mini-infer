@@ -25,6 +25,16 @@ from .v4_prefix_caching import (
     PrefixScheduler,
     PrefixCacheEngine,
 )
+from .v5_triton_ops import (
+    triton_rms_norm,
+    triton_store_kvcache,
+    patch_model_with_triton_rmsnorm,
+)
+from .v5_cuda_graph import (
+    TritonPrefixPagedKVCache,
+    CUDAGraphRunner,
+    FastPagedEngine,
+)
 
 __all__ = [
     "ModelConfig",
@@ -51,4 +61,10 @@ __all__ = [
     "PrefixPagedKVCache",
     "PrefixScheduler",
     "PrefixCacheEngine",
+    "triton_rms_norm",
+    "triton_store_kvcache",
+    "patch_model_with_triton_rmsnorm",
+    "TritonPrefixPagedKVCache",
+    "CUDAGraphRunner",
+    "FastPagedEngine",
 ]
